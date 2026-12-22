@@ -98,6 +98,27 @@ def _looks_like_mys_credential_arg(text: str) -> bool:
     return bool(contains_mys_cookie_signature(s) or _MYS_CREDENTIAL_FIRST_TOKEN_RE.match(s))
 
 
+_RECIPE_PAGE_SIZE = 60
+_RECIPE_TRAILING_PAGE_RE = re.compile(r"^(?P<query>.+?)\s+(?P<page>\d+)$")
+
+
+def split_recipe_query_page(raw_query: str) -> tuple[str, int | None]:
+    """Split optional trailing positive integer page number from a recipe query."""
+    q = (raw_query or "").strip()
+    if not q:
+        return "", None
+    m = _RECIPE_TRAILING_PAGE_RE.fullmatch(q)
+    if not m:
+        return q, None
+    page_str = m.group("page")
+    if not page_str.isascii() or len(page_str) > 6:
+        return q, None
+    page_num = int(page_str)
+    if page_num < 1:
+        return q, None
+    return m.group("query").strip(), page_num
+
+
 def _fmt_stat_count(n: int | None) -> str:
     if n is None:
         return ""
@@ -1030,16 +1051,48 @@ class PlanetRouter:
             fb,
         )
 
-    def _handle_recipe(self, query: str) -> HandlerResult:
-        res = self.catalog.find_recipe_or_by_ingredient(query)
-        if res["mode"] == "empty":
+    def _handle_recipe(
+        self,
+        query: str,
+        *,
+        ingredient_quality: str = "",
+        page_no: int | None = None,
+    ) -> HandlerResult:
+        raw_q = (query or "").strip()
+        raw_iq = (ingredient_quality or "").strip()
+
+        clean_q = raw_q
+        resolved_page = max(1, page_no) if page_no is not None else 1
+        if raw_q and (page_no is None or page_no == 1):
+            # Only strip a trailing page number if raw_q itself is not an exact recipe name/alias.
+            all_recipes = self.loader.get_recipes_full()
+            canonical_raw = self.catalog.resolve_alias(raw_q)
+            is_exact_recipe = any(
+                r.get("name") in (raw_q, canonical_raw)
+                or raw_q in (r.get("aliases") or [])
+                or canonical_raw in (r.get("aliases") or [])
+                for r in all_recipes
+            )
+            if not is_exact_recipe:
+                stripped_q, parsed_page = split_recipe_query_page(raw_q)
+                if parsed_page is not None:
+                    clean_q = stripped_q
+                    resolved_page = parsed_page
+
+        res = self.catalog.find_recipe_or_by_ingredient(clean_q, ingredient_quality=raw_iq)
+        mode = res["mode"]
+        if mode == "empty":
             return HandlerResult.plain(
                 f"共收录 {res['total']} 道菜谱。用法：\n"
                 "p菜谱 <菜名> 查看详情\n"
                 "p菜谱 <食材名> 反查可用该食材做的菜（含蔬菜/水果类通用）\n"
-                "或发送「p菜谱列表」查看全部。"
+                "p菜谱 <品质> [食材] 按材料品质筛选（如：p菜谱 紫·小麦、p菜谱 金色材料、p菜谱 金 草莓、p菜谱 普通）\n"
+                "支持尾随页码翻页（如：p菜谱 紫 2），或发送「p菜谱列表」查看全部。"
             )
-        if res["mode"] == "detail" and res["recipe"]:
+        if mode in ("invalid_quality", "quality_conflict"):
+            flt_msg = str((res.get("filter") or {}).get("message") or "材料品质参数无效。")
+            return HandlerResult.plain(flt_msg)
+        if mode == "detail" and res["recipe"]:
             r = res["recipe"]
             stamina_val = "-" if r.get("stamina") is None else str(r["stamina"])
             rows = [
@@ -1098,9 +1151,55 @@ class PlanetRouter:
             )
 
         matches = res["matches"]
+        flt = res.get("filter") if isinstance(res.get("filter"), dict) else None
         if not matches:
-            return HandlerResult.plain(f"菜谱未找到「{query}」（按菜名或食材均无匹配）。")
-        displayed = matches[:60]
+            if flt and flt.get("quality"):
+                q_label = str(flt.get("quality_label") or flt["quality"])
+                q_short = str(flt.get("quality_short") or flt["quality"])
+                ing_disp = str(flt.get("ingredient") or "").strip()
+                if ing_disp:
+                    return HandlerResult.plain(
+                        f"菜谱未找到需「{q_label} · {ing_disp}」的配方。\n"
+                        f"可尝试去掉品质查看全部含该食材的菜（如 p菜谱 {ing_disp}），"
+                        f"或直接按品质筛选（如 p菜谱 {q_short}）。"
+                    )
+                return HandlerResult.plain(
+                    f"当前收录的菜谱中暂无需要「{q_label}」材料的菜谱。\n"
+                    "可尝试：p菜谱 金色材料、p菜谱 紫色材料、p菜谱 普通，或按具体食材筛选（如 p菜谱 紫·小麦）。"
+                )
+            return HandlerResult.plain(f"菜谱未找到「{clean_q}」（按菜名或食材均无匹配）。")
+
+        total_matches = len(matches)
+        total_pages = max(1, math.ceil(total_matches / _RECIPE_PAGE_SIZE))
+        cur_page = max(1, min(resolved_page, total_pages))
+        displayed = matches[(cur_page - 1) * _RECIPE_PAGE_SIZE : cur_page * _RECIPE_PAGE_SIZE]
+        subtitle = (
+            f"第 {cur_page}/{total_pages} 页 · 共 {total_matches} 道"
+            if total_matches > _RECIPE_PAGE_SIZE
+            else f"共 {total_matches} 道"
+        )
+
+        if flt and flt.get("quality"):
+            q_label = str(flt.get("quality_label") or flt["quality"])
+            q_short = str(flt.get("quality_short") or flt["quality"])
+            ing_disp = str(flt.get("ingredient") or "").strip()
+            if ing_disp:
+                card_title = f"需「{q_label} · {ing_disp}」的菜谱（含通用分类）"
+                fb_title = f"需「{q_label} · {ing_disp}」的菜谱"
+                cmd_query_for_page = clean_q or f"{q_short}·{ing_disp}"
+            elif flt.get("quality") == "B":
+                card_title = f"全部为「{q_label}」材料的菜谱"
+                fb_title = card_title
+                cmd_query_for_page = clean_q or q_short
+            else:
+                card_title = f"需「{q_label}」材料的菜谱"
+                fb_title = card_title
+                cmd_query_for_page = clean_q or q_short
+        else:
+            card_title = f"含「{clean_q}」的菜谱（含通用分类）"
+            fb_title = f"含「{clean_q}」的菜谱"
+            cmd_query_for_page = clean_q
+
         rows = [
             {
                 "name": r["name"],
@@ -1120,27 +1219,41 @@ class PlanetRouter:
             for r in displayed
         ]
         cols = 2 if len(rows) <= 6 else 3
-        fb = "\n".join(
-            [
-                f"【含「{query}」的菜谱（共 {len(matches)} 道）】",
-                *(
-                    f"· {r['name']}（{r.get('category') or '-'} · {r.get('cooker') or '-'} · 体力{'-' if r.get('stamina') is None else r['stamina']}）｜配方：{format_recipe_ingredients(r)}"
-                    for r in matches[:25]
-                ),
-            ]
+
+        next_page = cur_page + 1 if cur_page < total_pages else 1
+        page_hint = (
+            f"翻页：p菜谱 {cmd_query_for_page} {next_page}（第 {cur_page}/{total_pages} 页）"
+            if total_pages > 1
+            else ""
         )
+        foot = (
+            f"{page_hint}｜发送 p菜谱 <菜名> 查看详情"
+            if page_hint
+            else "发送 p菜谱 <菜名> 查看单道菜谱详情"
+        )
+
+        fb_lines = [
+            f"【{fb_title}（{subtitle}）】",
+            *(
+                f"· {r['name']}（{r.get('category') or '-'} · {r.get('cooker') or '-'} · 体力{'-' if r.get('stamina') is None else r['stamina']}）｜配方：{format_recipe_ingredients(r)}"
+                for r in displayed[:25]
+            ),
+        ]
+        if page_hint:
+            fb_lines.append(page_hint)
+
         return HandlerResult.render(
             "datalist.html",
             {
                 "enTitle": "RECIPE SEARCH",
-                "title": f"含「{query}」的菜谱（含通用分类）",
-                "subtitle": f"共 {len(matches)} 道",
+                "title": card_title,
+                "subtitle": subtitle,
                 "cols": cols,
                 "banner": {"kind": "warn", "text": WARN_BETA_TEXT},
                 "groups": [{"items": rows}],
-                "foot": "发送 p菜谱 <菜名> 查看单道菜谱详情",
+                "foot": foot,
             },
-            fb,
+            "\n".join(fb_lines),
         )
 
     def _flower_usage_hint(self) -> str:
@@ -2050,8 +2163,18 @@ class PlanetRouter:
             return self._handle_island_list()
         return self._handle_codex_list(kind, page_no)
 
-    def build_recipe_result(self, query: str) -> HandlerResult:
-        return self._handle_recipe((query or "").strip())
+    def build_recipe_result(
+        self,
+        query: str,
+        *,
+        ingredient_quality: str = "",
+        page_no: int | None = None,
+    ) -> HandlerResult:
+        return self._handle_recipe(
+            (query or "").strip(),
+            ingredient_quality=(ingredient_quality or "").strip(),
+            page_no=page_no,
+        )
 
     def build_flower_detail_result(self, query: str) -> HandlerResult:
         return self._handle_flower_detail((query or "").strip())

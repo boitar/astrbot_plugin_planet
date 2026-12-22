@@ -23,7 +23,7 @@ from mcp.types import CallToolResult
 from .planet import __version__
 from .planet.config import PluginConfig
 from .planet.data.loader import PlanetDataLoader
-from .planet.handlers.router import PlanetRouter
+from .planet.handlers.router import PlanetRouter, split_recipe_query_page
 from .planet.http_client import AsyncHttpClient
 from .planet.models.types import CommandContext, HandlerResult, PluginMessage
 from .planet.render.renderer import PlanetRenderer
@@ -1432,22 +1432,54 @@ class PlanetStar(Star):
         return await self._try_deliver_visual_result(event, card_res, summary=summary)
 
     @filter.llm_tool(name="planet_search_recipe")
-    async def planet_search_recipe(self, event: AstrMessageEvent, query: str = "") -> str | CallToolResult:
-        """查询《星布谷地》菜谱详情卡片，或根据菜名关键词/食材反查带完整配方的菜谱候选卡片（支持蔬菜类/水果类/鱼类等通用分类）。
+    async def planet_search_recipe(
+        self,
+        event: AstrMessageEvent,
+        query: str = "",
+        ingredient_quality: str = "",
+        page: int = 1,
+    ) -> str | CallToolResult:
+        """查询《星布谷地》菜谱详情卡片，或按菜名关键词、食材及材料品质（金色/S、紫色/A、白色/普通/B、幻彩）反查带完整配方的菜谱候选卡片（支持通用分类与翻页）。
 
         Args:
-            query(string): 菜谱名称或食材名称（例如：清炖草鱼汤、蛋糕、谷物粥、竹笋、番茄）。
+            query(string): 菜谱名称、食材名称或带品质的查询词（例如：清炖草鱼汤、蛋糕、谷物粥、小麦、紫·小麦、金色材料；仅按品质筛选时可留空并设置 ingredient_quality）。
+            ingredient_quality(string): 可选，按所需材料品质筛选：金色/金/S、紫色/紫/A、白色/普通/蓝/B、幻彩（留空表示不限品质）。
+            page(number): 可选，结果超过 60 道时的页码（从 1 开始，默认 1）。
         """
         if not self._is_llm_tool_allowed(event):
             return _disallowed_tool_result()
         q, err = _validate_str_arg(query, "query")
         if err is not None:
             return err
-        assert q is not None
-        res = self.catalog.find_recipe_or_by_ingredient(q)
-        if res["mode"] == "empty":
+        iq, err = _validate_str_arg(ingredient_quality, "ingredient_quality")
+        if err is not None:
+            return err
+        assert q is not None and iq is not None
+        page_no = _coerce_page(page, 1)
+
+        clean_q = q
+        resolved_page = page_no
+        if q and page_no == 1:
+            canonical_raw = self.catalog.resolve_alias(q)
+            is_exact_recipe = any(
+                r.get("name") in (q, canonical_raw)
+                or q in (r.get("aliases") or [])
+                or canonical_raw in (r.get("aliases") or [])
+                for r in self.loader.get_recipes_full()
+            )
+            if not is_exact_recipe:
+                stripped_q, parsed_page = split_recipe_query_page(q)
+                if parsed_page is not None:
+                    clean_q = stripped_q
+                    resolved_page = parsed_page
+
+        res = self.catalog.find_recipe_or_by_ingredient(clean_q, ingredient_quality=iq)
+        mode = res["mode"]
+        if mode == "empty":
             return self.router.build_recipe_result("").messages[0].text
-        if res["mode"] == "detail" and res["recipe"]:
+        if mode in ("invalid_quality", "quality_conflict"):
+            return str((res.get("filter") or {}).get("message") or "材料品质参数无效。")
+        if mode == "detail" and res["recipe"]:
             r = res["recipe"]
             ings = format_recipe_ingredients(r)
             buff = r.get("buff") or {}
@@ -1462,7 +1494,7 @@ class PlanetStar(Star):
                 f"体力：{stamina_str}｜品质：{grade_name(r.get('quality'), 'SAB')}｜效果：{buff_txt}\n"
                 f"所需食材：{ings}\n介绍：{r.get('description') or '-'}"
             )
-            card_res = self.router.build_recipe_result(q)
+            card_res = self.router.build_recipe_result(clean_q, ingredient_quality=iq, page_no=resolved_page)
             summary = (
                 f"已直接发送《星布谷地》菜谱详情卡片「{r['name']}」，"
                 "请只简短自然地回应一句即可，不要重复展开全部配方与属性。"
@@ -1470,20 +1502,33 @@ class PlanetStar(Star):
             return await self._try_deliver_visual_result(
                 event, card_res, summary=summary, fallback_text=fallback
             )
+
+        card_res = self.router.build_recipe_result(clean_q, ingredient_quality=iq, page_no=resolved_page)
         matches = res["matches"]
         if not matches:
-            return f"未找到与「{q}」匹配的菜谱或食材。"
-        lines = [f"【含「{q}」的菜谱（共 {len(matches)} 道）】"]
-        for r in matches[:15]:
+            return card_res.messages[0].text
+
+        td = card_res.messages[0].template_data
+        card_title = str(td.get("title") or f"含「{clean_q}」的菜谱")
+        subtitle = str(td.get("subtitle") or f"共 {len(matches)} 道")
+        page_size = 60
+        total_pages = max(1, (len(matches) + page_size - 1) // page_size)
+        cur_page = max(1, min(resolved_page, total_pages))
+        displayed = matches[(cur_page - 1) * page_size : cur_page * page_size]
+
+        lines = [f"【{card_title}（{subtitle}）】"]
+        for r in displayed[:15]:
             stamina_str = "-" if r.get("stamina") is None else str(r["stamina"])
             ing_str = format_recipe_ingredients(r)
             lines.append(
                 f"- {r['name']}（{r.get('category') or '-'} / {r.get('cooker') or '-'} / 体力{stamina_str}）｜配方：{ing_str}"
             )
+        if total_pages > 1:
+            next_page = cur_page + 1 if cur_page < total_pages else 1
+            lines.append(f"提示：当前第 {cur_page}/{total_pages} 页，可传入 page={next_page} 查看其他页。")
         fallback = "\n".join(lines)
-        card_res = self.router.build_recipe_result(q)
         summary = (
-            f"已直接发送《星布谷地》含「{q}」的菜谱候选卡片（共 {len(matches)} 道，已附完整配方），"
+            f"已直接发送《星布谷地》{card_title}卡片（{subtitle}，已附完整配方），"
             "请只简短自然地回应一句即可，不要重复展开全部列表。"
         )
         return await self._try_deliver_visual_result(

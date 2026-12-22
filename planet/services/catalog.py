@@ -125,16 +125,87 @@ def grade_name(quality: Any, mode: str = "SABC") -> str:
     return s or "-"
 
 
-_INGREDIENT_QUALITY_PREFIX: dict[str, str] = {
+_INGREDIENT_QUALITY_SHORT: dict[str, str] = {
     "S": "金",
-    "金色": "金",
-    "金": "金",
     "A": "紫",
-    "紫色": "紫",
-    "紫": "紫",
+    "B": "普通",
     "幻彩": "幻彩",
 }
-_INGREDIENT_NORMAL_QUALITIES: frozenset[str] = frozenset({"", "B", "C", "蓝色", "蓝", "白色", "白"})
+_INGREDIENT_QUALITY_LABEL: dict[str, str] = {
+    "S": "金色",
+    "A": "紫色",
+    "B": "白色/普通",
+    "幻彩": "幻彩",
+}
+_INGREDIENT_QUALITY_EXACT_MAP: dict[str, str] = {
+    "s": "S",
+    "金": "S",
+    "金色": "S",
+    "a": "A",
+    "紫": "A",
+    "紫色": "A",
+    "": "B",
+    "b": "B",
+    "c": "B",
+    "白": "B",
+    "白色": "B",
+    "蓝": "B",
+    "蓝色": "B",
+    "普通": "B",
+    "常规": "B",
+    "幻彩": "幻彩",
+}
+_QUALITY_TOKEN_RE = re.compile(
+    r"^(金色?|紫色?|白色?|蓝色?|普通|常规|幻彩|[sSaAbB])(?:级|品质|品)?(?:材料|食材)?$",
+    re.I,
+)
+_QUALITY_COMPACT_PREFIX_RE = re.compile(
+    r"^(金色|紫色|白色|蓝色|普通|常规|幻彩|金|紫|白|蓝|[sSaAbB])(?:级|品质|品)?(?:材料|食材)?(.+)$",
+    re.I,
+)
+_RECIPE_GENERAL_SEP_RE = re.compile(r"[\s·・•.\-:：、,，+＋]+")
+_RECIPE_SLASH_SEP_RE = re.compile(r"[/／]+")
+
+SUPPORTED_INGREDIENT_QUALITIES_HINT = "支持的材料品质：金色（金/S）、紫色（紫/A）、白色/普通（白/普通/蓝/B）、幻彩"
+
+
+def normalize_ingredient_quality(quality: Any) -> str:
+    """Normalize recipe ingredient quality to canonical S / A / B / 幻彩; return '' for unknown non-empty values."""
+    if quality is None:
+        return "B"
+    raw = str(quality).strip()
+    if not raw:
+        return "B"
+    direct = _INGREDIENT_QUALITY_EXACT_MAP.get(raw.lower())
+    if direct:
+        return direct
+    m = _QUALITY_TOKEN_RE.fullmatch(raw)
+    if m:
+        return _INGREDIENT_QUALITY_EXACT_MAP.get(m.group(1).lower(), "")
+    return ""
+
+
+def parse_ingredient_quality_token(token: Any) -> str:
+    """Parse a standalone user-facing quality token (strictly matching _QUALITY_TOKEN_RE)."""
+    if token is None:
+        return ""
+    raw = str(token).strip()
+    if not raw:
+        return ""
+    m = _QUALITY_TOKEN_RE.fullmatch(raw)
+    if not m:
+        return ""
+    return _INGREDIENT_QUALITY_EXACT_MAP.get(m.group(1).lower(), "")
+
+
+def ingredient_quality_short(quality: Any) -> str:
+    norm = normalize_ingredient_quality(quality)
+    return _INGREDIENT_QUALITY_SHORT.get(norm, str(quality or "").strip())
+
+
+def ingredient_quality_label(quality: Any) -> str:
+    norm = normalize_ingredient_quality(quality)
+    return _INGREDIENT_QUALITY_LABEL.get(norm, str(quality or "").strip())
 
 
 def format_recipe_ingredients(recipe: dict[str, Any], *, empty: str = "-") -> str:
@@ -142,7 +213,7 @@ def format_recipe_ingredients(recipe: dict[str, Any], *, empty: str = "-") -> st
 
     - Options within one slot are joined with `/` (e.g. `水果类/鲜花`).
     - Distinct slots are joined with ` + ` (e.g. `草鱼 + 蔬菜类 + 鲜花`).
-    - Above-normal qualities (`S` 金 / `A` 紫) and non-empty `note` are annotated compactly;
+    - Above-normal qualities (`S` 金 / `A` 紫 / `幻彩`) and non-empty `note` are annotated compactly;
       normal `B` quality is omitted for readability.
     """
     parts: list[str] = []
@@ -152,8 +223,9 @@ def format_recipe_ingredients(recipe: dict[str, Any], *, empty: str = "-") -> st
         names = [str(n).strip() for n in (ing.get("names") or []) if str(n).strip()]
         slot = "/".join(names)
         qual = str(ing.get("quality") or "").strip()
-        if qual and qual not in _INGREDIENT_NORMAL_QUALITIES:
-            q_label = _INGREDIENT_QUALITY_PREFIX.get(qual, qual)
+        norm_qual = normalize_ingredient_quality(qual)
+        if qual and norm_qual != "B":
+            q_label = _INGREDIENT_QUALITY_SHORT.get(norm_qual, qual)
             slot = f"{q_label}·{slot}" if slot else q_label
         note = str(ing.get("note") or "").strip()
         if note:
@@ -192,9 +264,328 @@ class CatalogService:
         self.source_manager = source_manager
         self._alias_map = loader.get_alias_map()
         self._taxonomy_parents, self._taxonomy_children = self._build_taxonomy()
+        (
+            self._known_ingredient_nodes,
+            self._known_entity_names,
+            self._crop_variety_quality,
+        ) = self._build_ingredient_indexes()
 
     def resolve_alias(self, query: str) -> str:
         return resolve_alias(query, self._alias_map)
+
+    def _build_ingredient_indexes(
+        self,
+    ) -> tuple[set[str], set[str], dict[str, tuple[str, str]]]:
+        ingredient_nodes: set[str] = set(self._taxonomy_parents.keys()) | set(self._taxonomy_children.keys())
+        for r in self.loader.get_recipes_full():
+            for ing in r.get("ingredients") or []:
+                if not isinstance(ing, dict):
+                    continue
+                for n in ing.get("names") or []:
+                    s = str(n).strip()
+                    if s:
+                        ingredient_nodes.add(s)
+
+        crop_variety_quality: dict[str, tuple[str, str]] = {}
+        entity_names: set[str] = set(ingredient_nodes)
+
+        for crop_group in self.loader.get_crops_full().get("crops") or []:
+            kind = str(crop_group.get("kind") or "").strip()
+            if kind:
+                ingredient_nodes.add(kind)
+                entity_names.add(kind)
+            for var in crop_group.get("varieties") or []:
+                if not isinstance(var, dict):
+                    continue
+                vname = str(var.get("name") or "").strip()
+                variant = str(var.get("variant") or "").strip()
+                if vname:
+                    entity_names.add(vname)
+                    if variant and variant != "普通" and kind:
+                        vqual = normalize_ingredient_quality(var.get("quality"))
+                        if vqual:
+                            crop_variety_quality[vname] = (vqual, kind)
+
+        for cre in self.loader.get_creatures_full():
+            cname = str(cre.get("name") or "").strip()
+            if cname:
+                entity_names.add(cname)
+
+        # Also recognize aliases whose canonical target is a known ingredient/entity.
+        for alias_low, canonical in self._alias_map.items():
+            if canonical in ingredient_nodes or f"{canonical}类" in ingredient_nodes:
+                ingredient_nodes.add(alias_low)
+                entity_names.add(alias_low)
+            elif canonical in entity_names:
+                entity_names.add(alias_low)
+
+        return ingredient_nodes, entity_names, crop_variety_quality
+
+    def _is_known_ingredient_term(self, term: str, extra_nodes: set[str] | None = None) -> bool:
+        t = (term or "").strip()
+        if not t:
+            return False
+        canonical = self.resolve_alias(t)
+        nodes = self._known_ingredient_nodes
+        for cand in (t, t.lower(), canonical, canonical.lower(), f"{t}类", f"{canonical}类"):
+            if cand in nodes or (extra_nodes is not None and cand in extra_nodes):
+                return True
+        return False
+
+    def _is_protected_entity_or_recipe_substring(
+        self,
+        q: str,
+        canonical: str,
+        all_recipes: list[dict[str, Any]],
+        extra_nodes: set[str],
+    ) -> bool:
+        for cand in (q, q.lower(), canonical, canonical.lower()):
+            if cand in self._known_entity_names or cand in extra_nodes:
+                return True
+        if self._is_known_ingredient_term(q, extra_nodes):
+            return True
+        for r in all_recipes:
+            rname = str(r.get("name") or "")
+            if q in rname or canonical in rname:
+                return True
+            for alias in r.get("aliases") or []:
+                astr = str(alias or "")
+                if q in astr or canonical in astr:
+                    return True
+        return False
+
+    def _expand_crop_variety_in_terms(
+        self,
+        terms: list[str],
+        quality: str,
+    ) -> tuple[list[str], str | None]:
+        """Expand any non-normal crop variety name inside `terms`; detect quality conflict if any."""
+        expanded: list[str] = []
+        for term in terms:
+            t = term.strip()
+            if not t:
+                continue
+            canonical = self.resolve_alias(t)
+            cv = self._crop_variety_quality.get(t) or self._crop_variety_quality.get(canonical)
+            if cv is not None:
+                cv_qual, crop_kind = cv
+                if quality and cv_qual != quality:
+                    return [], (
+                        f"品质条件冲突：「{t}」本身属于{ingredient_quality_label(cv_qual)}"
+                        f"（{ingredient_quality_short(cv_qual)}），与指定的"
+                        f"{ingredient_quality_label(quality)}（{ingredient_quality_short(quality)}）不一致。"
+                    )
+                expanded.append(crop_kind)
+            else:
+                expanded.append(t)
+        return expanded, None
+
+    def _parse_recipe_quality_query(
+        self,
+        q: str,
+        all_recipes: list[dict[str, Any]],
+        extra_nodes: set[str],
+    ) -> dict[str, Any]:
+        """Parse quality + optional ingredient terms from a user recipe query.
+
+        Returns a dict with keys:
+        - matched: bool
+        - quality: canonical S/A/B/幻彩 or ''
+        - ingredients: list[str]
+        - source: 'quality_only' | 'crop_variety' | 'separator' | 'compact' | ''
+        - conflict_message: str (non-empty when internal contradiction is found)
+        """
+        # 1. Standalone quality token (e.g. 金 / 金色材料 / S / 紫 / 普通 / 幻彩)
+        q_only = parse_ingredient_quality_token(q)
+        if q_only:
+            return {
+                "matched": True,
+                "quality": q_only,
+                "ingredients": [],
+                "source": "quality_only",
+                "conflict_message": "",
+            }
+
+        # 2. Crop variety with intrinsic non-normal quality (e.g. 奇异小麦 / 丰硕小麦 / 梦幻果王草莓 / 瘦小小麦)
+        canonical = self.resolve_alias(q)
+        cv = self._crop_variety_quality.get(q) or self._crop_variety_quality.get(canonical)
+        if cv is not None:
+            cv_qual, crop_kind = cv
+            return {
+                "matched": True,
+                "quality": cv_qual,
+                "ingredients": [crop_kind],
+                "source": "crop_variety",
+                "conflict_message": "",
+            }
+
+        # 3. Explicit separator combinations (forward & reverse)
+        # 3a. General separators (preserving `/` inside the ingredient side for OR multi-candidates like 金·素食/荤菜)
+        gen_parts = [p.strip() for p in _RECIPE_GENERAL_SEP_RE.split(q) if p.strip()]
+        if len(gen_parts) >= 2:
+            first_q = parse_ingredient_quality_token(gen_parts[0])
+            last_q = parse_ingredient_quality_token(gen_parts[-1])
+            if first_q and last_q and len(gen_parts) == 2:
+                if first_q != last_q:
+                    return {
+                        "matched": True,
+                        "quality": "",
+                        "ingredients": [],
+                        "source": "separator",
+                        "conflict_message": (
+                            f"品质条件冲突：「{q}」同时指定了"
+                            f"{ingredient_quality_label(first_q)}与{ingredient_quality_label(last_q)}，请只指定一种品质。"
+                        ),
+                    }
+                return {
+                    "matched": True,
+                    "quality": first_q,
+                    "ingredients": [],
+                    "source": "quality_only",
+                    "conflict_message": "",
+                }
+            if first_q:
+                rest_text = " ".join(gen_parts[1:]).strip()
+                ing_terms = [t.strip() for t in _RECIPE_SLASH_SEP_RE.split(rest_text) if t.strip()]
+                if ing_terms:
+                    expanded, conflict_msg = self._expand_crop_variety_in_terms(ing_terms, first_q)
+                    if conflict_msg:
+                        return {
+                            "matched": True,
+                            "quality": first_q,
+                            "ingredients": [],
+                            "source": "separator",
+                            "conflict_message": conflict_msg,
+                        }
+                    return {
+                        "matched": True,
+                        "quality": first_q,
+                        "ingredients": expanded,
+                        "source": "separator",
+                        "conflict_message": "",
+                    }
+            if last_q:
+                front_text = " ".join(gen_parts[:-1]).strip()
+                ing_terms = [t.strip() for t in _RECIPE_SLASH_SEP_RE.split(front_text) if t.strip()]
+                if ing_terms:
+                    expanded, conflict_msg = self._expand_crop_variety_in_terms(ing_terms, last_q)
+                    if conflict_msg:
+                        return {
+                            "matched": True,
+                            "quality": last_q,
+                            "ingredients": [],
+                            "source": "separator",
+                            "conflict_message": conflict_msg,
+                        }
+                    return {
+                        "matched": True,
+                        "quality": last_q,
+                        "ingredients": expanded,
+                        "source": "separator",
+                        "conflict_message": "",
+                    }
+
+        # 3b. Slash separator (`/` or `／`) when one side is a valid quality token (e.g. 紫/小麦, 小麦/紫)
+        slash_parts = [p.strip() for p in _RECIPE_SLASH_SEP_RE.split(q) if p.strip()]
+        if len(slash_parts) >= 2:
+            first_q = parse_ingredient_quality_token(slash_parts[0])
+            last_q = parse_ingredient_quality_token(slash_parts[-1])
+            if first_q and last_q and len(slash_parts) == 2:
+                if first_q != last_q:
+                    return {
+                        "matched": True,
+                        "quality": "",
+                        "ingredients": [],
+                        "source": "separator",
+                        "conflict_message": (
+                            f"品质条件冲突：「{q}」同时指定了"
+                            f"{ingredient_quality_label(first_q)}与{ingredient_quality_label(last_q)}，请只指定一种品质。"
+                        ),
+                    }
+                return {
+                    "matched": True,
+                    "quality": first_q,
+                    "ingredients": [],
+                    "source": "quality_only",
+                    "conflict_message": "",
+                }
+            if first_q:
+                ing_terms = [p for p in slash_parts[1:] if p]
+                if ing_terms:
+                    expanded, conflict_msg = self._expand_crop_variety_in_terms(ing_terms, first_q)
+                    if conflict_msg:
+                        return {
+                            "matched": True,
+                            "quality": first_q,
+                            "ingredients": [],
+                            "source": "separator",
+                            "conflict_message": conflict_msg,
+                        }
+                    return {
+                        "matched": True,
+                        "quality": first_q,
+                        "ingredients": expanded,
+                        "source": "separator",
+                        "conflict_message": "",
+                    }
+            if last_q:
+                ing_terms = [p for p in slash_parts[:-1] if p]
+                if ing_terms:
+                    expanded, conflict_msg = self._expand_crop_variety_in_terms(ing_terms, last_q)
+                    if conflict_msg:
+                        return {
+                            "matched": True,
+                            "quality": last_q,
+                            "ingredients": [],
+                            "source": "separator",
+                            "conflict_message": conflict_msg,
+                        }
+                    return {
+                        "matched": True,
+                        "quality": last_q,
+                        "ingredients": expanded,
+                        "source": "separator",
+                        "conflict_message": "",
+                    }
+
+        # 4. Compact form without separator (e.g. 紫小麦 / 紫色小麦 / 紫麦子 / 金草莓 / 金水果 / 紫蔬菜 / 普通小麦 / 金蓝莓 / S草莓)
+        # Strict anti-false-positive guard: NEVER split known ingredients/categories/crops/creatures or recipe-name substrings!
+        if len(gen_parts) == 1 and not self._is_protected_entity_or_recipe_substring(
+            q, canonical, all_recipes, extra_nodes
+        ):
+            m = _QUALITY_COMPACT_PREFIX_RE.fullmatch(q)
+            if m:
+                prefix_raw = m.group(1)
+                rest = m.group(2).strip()
+                prefix_q = _INGREDIENT_QUALITY_EXACT_MAP.get(prefix_raw.lower(), "")
+                is_ascii_letter_prefix = len(prefix_raw) == 1 and prefix_raw.isascii() and prefix_raw.isalpha()
+                if prefix_q and rest and not (is_ascii_letter_prefix and rest[0].isascii() and rest[0].isalpha()):
+                    rest_terms = [t.strip() for t in _RECIPE_SLASH_SEP_RE.split(rest) if t.strip()]
+                    if rest_terms and all(self._is_known_ingredient_term(t, extra_nodes) for t in rest_terms):
+                        expanded, conflict_msg = self._expand_crop_variety_in_terms(rest_terms, prefix_q)
+                        if conflict_msg:
+                            return {
+                                "matched": True,
+                                "quality": prefix_q,
+                                "ingredients": [],
+                                "source": "compact",
+                                "conflict_message": conflict_msg,
+                            }
+                        return {
+                            "matched": True,
+                            "quality": prefix_q,
+                            "ingredients": expanded,
+                            "source": "compact",
+                            "conflict_message": "",
+                        }
+
+        return {
+            "matched": False,
+            "quality": "",
+            "ingredients": [],
+            "source": "",
+            "conflict_message": "",
+        }
 
     def _build_taxonomy(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         parents: dict[str, set[str]] = {}
@@ -358,15 +749,175 @@ class CatalogService:
 
     # ---------- Recipes ----------
 
-    def find_recipe_or_by_ingredient(self, raw_query: str) -> dict[str, Any]:
+    def _filter_recipes_by_quality(
+        self,
+        all_recipes: list[dict[str, Any]],
+        quality: str,
+        ingredient_terms: list[str],
+        *,
+        source: str,
+    ) -> dict[str, Any]:
+        """Slot-level quality filtering with direct-first then taxonomy-expanded ordering."""
+        if not ingredient_terms:
+            hits: list[dict[str, Any]] = []
+            for r in all_recipes:
+                ings = [ing for ing in (r.get("ingredients") or []) if isinstance(ing, dict)]
+                if not ings:
+                    continue
+                slot_qualities = [normalize_ingredient_quality(ing.get("quality")) for ing in ings]
+                if quality == "B":
+                    if all(sq == "B" for sq in slot_qualities):
+                        hits.append(r)
+                else:
+                    if any(sq == quality for sq in slot_qualities):
+                        hits.append(r)
+            return {
+                "mode": "search",
+                "recipe": None,
+                "matches": hits,
+                "total": len(all_recipes),
+                "filter": {
+                    "quality": quality,
+                    "quality_short": ingredient_quality_short(quality),
+                    "quality_label": ingredient_quality_label(quality),
+                    "ingredient": "",
+                    "ingredients": [],
+                    "mode": "quality_only",
+                    "source": source,
+                    "direct_count": len(hits),
+                    "expanded_count": 0,
+                },
+            }
+
+        direct_names: set[str] = set()
+        expanded_scope: set[str] = set()
+        display_ingredients: list[str] = []
+        extra_nodes = {
+            str(n).strip()
+            for r in all_recipes
+            for ing in (r.get("ingredients") or [])
+            if isinstance(ing, dict)
+            for n in (ing.get("names") or [])
+            if str(n).strip()
+        }
+
+        for raw_term in ingredient_terms:
+            t = raw_term.strip()
+            if not t:
+                continue
+            canonical = self.resolve_alias(t)
+            disp = canonical or t
+            if disp not in display_ingredients:
+                display_ingredients.append(disp)
+
+            direct_names.add(t)
+            direct_names.add(canonical)
+            for suffix_cand in (f"{t}类", f"{canonical}类"):
+                if (
+                    suffix_cand in self._known_ingredient_nodes
+                    or suffix_cand in extra_nodes
+                    or suffix_cand in self._taxonomy_children
+                    or suffix_cand in self._taxonomy_parents
+                ):
+                    direct_names.add(suffix_cand)
+
+            expanded_scope.update(self.ingredient_scope(t))
+
+        direct_hits: list[dict[str, Any]] = []
+        expanded_hits: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+
+        for r in all_recipes:
+            ings = [ing for ing in (r.get("ingredients") or []) if isinstance(ing, dict)]
+            if not ings:
+                continue
+            is_direct = False
+            is_expanded = False
+            for ing in ings:
+                if normalize_ingredient_quality(ing.get("quality")) != quality:
+                    continue
+                slot_names = [str(n).strip() for n in (ing.get("names") or []) if str(n).strip()]
+                if any(n in direct_names for n in slot_names):
+                    is_direct = True
+                    break
+                if any(n in expanded_scope for n in slot_names):
+                    is_expanded = True
+
+            if is_direct:
+                if id(r) not in seen_ids:
+                    seen_ids.add(id(r))
+                    direct_hits.append(r)
+            elif is_expanded:
+                if id(r) not in seen_ids:
+                    seen_ids.add(id(r))
+                    expanded_hits.append(r)
+
+        hits = [*direct_hits, *expanded_hits]
+        return {
+            "mode": "search",
+            "recipe": None,
+            "matches": hits,
+            "total": len(all_recipes),
+            "filter": {
+                "quality": quality,
+                "quality_short": ingredient_quality_short(quality),
+                "quality_label": ingredient_quality_label(quality),
+                "ingredient": "/".join(display_ingredients),
+                "ingredients": display_ingredients,
+                "mode": "quality_ingredient",
+                "source": source,
+                "direct_count": len(direct_hits),
+                "expanded_count": len(expanded_hits),
+            },
+        }
+
+    def find_recipe_or_by_ingredient(
+        self,
+        raw_query: str,
+        *,
+        ingredient_quality: str = "",
+    ) -> dict[str, Any]:
         q = (raw_query or "").strip()
+        raw_iq = (ingredient_quality or "").strip()
         all_recipes = self.loader.get_recipes_full()
-        if not q:
+
+        # 1. Explicit ingredient_quality parameter validation (strict, never silently ignored)
+        explicit_quality = ""
+        if raw_iq:
+            explicit_quality = parse_ingredient_quality_token(raw_iq)
+            if not explicit_quality:
+                return {
+                    "mode": "invalid_quality",
+                    "invalid_quality": raw_iq,
+                    "recipe": None,
+                    "matches": [],
+                    "total": len(all_recipes),
+                    "filter": {
+                        "quality": "",
+                        "quality_short": "",
+                        "quality_label": "",
+                        "ingredient": q,
+                        "invalid_quality": raw_iq,
+                        "message": f"不支持的材料品质「{raw_iq}」。{SUPPORTED_INGREDIENT_QUALITIES_HINT}",
+                    },
+                }
+
+        # 2. Empty query
+        if not q and not explicit_quality:
             return {"mode": "empty", "total": len(all_recipes), "recipe": None, "matches": []}
 
+        # Pure explicit quality filter (query="", ingredient_quality="金")
+        if not q and explicit_quality:
+            return self._filter_recipes_by_quality(
+                all_recipes,
+                explicit_quality,
+                [],
+                source="explicit",
+            )
+
         canonical = self.resolve_alias(q)
-        # Single exact recipe match enters detail view; duplicate-name exact matches enter search
-        # mode (exact matches first) so all same-name recipes and their formulas are shown together.
+
+        # 3. Exact recipe name / recipe alias priority (protects real recipe names from mis-splitting)
         exact_hits = [
             r
             for r in all_recipes
@@ -374,15 +925,125 @@ class CatalogService:
             or q in (r.get("aliases") or [])
             or canonical in (r.get("aliases") or [])
         ]
-        if len(exact_hits) == 1:
-            return {"mode": "detail", "recipe": exact_hits[0], "matches": exact_hits, "total": len(all_recipes)}
+        if not explicit_quality:
+            if len(exact_hits) == 1:
+                return {"mode": "detail", "recipe": exact_hits[0], "matches": exact_hits, "total": len(all_recipes)}
+            if len(exact_hits) > 1:
+                scope = self.ingredient_scope(q)
+                exact_ids = {id(r) for r in exact_hits}
+                extra_hits: list[dict[str, Any]] = []
+                for r in all_recipes:
+                    if id(r) in exact_ids:
+                        continue
+                    ings = r.get("ingredients") or []
+                    matched_ing = any(
+                        any(n in scope for n in (ing.get("names") or []))
+                        for ing in ings
+                        if isinstance(ing, dict)
+                    )
+                    if matched_ing or q in str(r.get("name") or "") or canonical in str(r.get("name") or ""):
+                        extra_hits.append(r)
+                return {
+                    "mode": "search",
+                    "recipe": None,
+                    "matches": [*exact_hits, *extra_hits],
+                    "total": len(all_recipes),
+                }
 
+        extra_nodes = {
+            str(n).strip()
+            for r in all_recipes
+            for ing in (r.get("ingredients") or [])
+            if isinstance(ing, dict)
+            for n in (ing.get("names") or [])
+            if str(n).strip()
+        }
+
+        # 4-7. Parse quality query (standalone quality / crop variety / separator / compact with guards)
+        parsed = self._parse_recipe_quality_query(q, all_recipes, extra_nodes)
+        if parsed["conflict_message"]:
+            return {
+                "mode": "quality_conflict",
+                "quality_conflict": True,
+                "recipe": None,
+                "matches": [],
+                "total": len(all_recipes),
+                "filter": {
+                    "quality": explicit_quality or parsed["quality"],
+                    "ingredient": q,
+                    "conflict": True,
+                    "message": parsed["conflict_message"],
+                },
+            }
+
+        parsed_quality = parsed["quality"]
+        parsed_ingredients = parsed["ingredients"]
+
+        if explicit_quality:
+            if parsed_quality:
+                if parsed_quality != explicit_quality:
+                    return {
+                        "mode": "quality_conflict",
+                        "quality_conflict": True,
+                        "recipe": None,
+                        "matches": [],
+                        "total": len(all_recipes),
+                        "filter": {
+                            "quality": explicit_quality,
+                            "query_quality": parsed_quality,
+                            "ingredient": "/".join(parsed_ingredients),
+                            "conflict": True,
+                            "message": (
+                                f"品质条件冲突：查询词「{q}」指定了"
+                                f"{ingredient_quality_label(parsed_quality)}（{ingredient_quality_short(parsed_quality)}），"
+                                f"但参数 ingredient_quality 指定了"
+                                f"{ingredient_quality_label(explicit_quality)}（{ingredient_quality_short(explicit_quality)}），请保持一致。"
+                            ),
+                        },
+                    }
+                # Same quality in both query and explicit parameter -> deduplicate cleanly
+                return self._filter_recipes_by_quality(
+                    all_recipes,
+                    explicit_quality,
+                    parsed_ingredients,
+                    source=parsed["source"] or "explicit",
+                )
+
+            ing_terms = [t.strip() for t in _RECIPE_SLASH_SEP_RE.split(q) if t.strip()]
+            expanded_terms, conflict_msg = self._expand_crop_variety_in_terms(ing_terms, explicit_quality)
+            if conflict_msg:
+                return {
+                    "mode": "quality_conflict",
+                    "quality_conflict": True,
+                    "recipe": None,
+                    "matches": [],
+                    "total": len(all_recipes),
+                    "filter": {
+                        "quality": explicit_quality,
+                        "ingredient": q,
+                        "conflict": True,
+                        "message": conflict_msg,
+                    },
+                }
+            return self._filter_recipes_by_quality(
+                all_recipes,
+                explicit_quality,
+                expanded_terms,
+                source="explicit",
+            )
+
+        if parsed["matched"] and parsed_quality:
+            return self._filter_recipes_by_quality(
+                all_recipes,
+                parsed_quality,
+                parsed_ingredients,
+                source=parsed["source"],
+            )
+
+        # Standard non-quality recipe/ingredient lookup (backward-compatible)
         scope = self.ingredient_scope(q)
-        exact_ids = {id(r) for r in exact_hits}
-        extra_hits: list[dict[str, Any]] = []
+        hits: list[dict[str, Any]] = []
         for r in all_recipes:
-            if id(r) in exact_ids:
-                continue
             ings = r.get("ingredients") or []
             matched_ing = any(
                 any(n in scope for n in (ing.get("names") or []))
@@ -390,9 +1051,8 @@ class CatalogService:
                 if isinstance(ing, dict)
             )
             if matched_ing or q in str(r.get("name") or "") or canonical in str(r.get("name") or ""):
-                extra_hits.append(r)
+                hits.append(r)
 
-        hits = [*exact_hits, *extra_hits]
         if not hits:
             fuzzy_hits = fuzzy_filter(all_recipes, q, lambda r: str(r.get("name") or ""), alias_map=self._alias_map, limit=12)
             hits = fuzzy_hits
